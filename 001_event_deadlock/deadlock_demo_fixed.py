@@ -1,12 +1,12 @@
-"""死锁复现实验（修复版）—— 与 deadlock_demo.py 完全相同的事故现场
+"""出餐流水线执行器（修复版）—— 三处缺陷逐一修掉
 
-修复三件套：
-① 前缀匹配，容忍版本间改名（门①不再依赖严格相等）
-② 状态驱动兜底：启动前独立检查前置脚本是否已完成（门②被绕开）
-③ wait 带超时，超时降级（永不永久阻塞）
+修复对应文章第七节的三件套：
+  ① 菜名改对，并放宽为前缀匹配，容忍版本迭代改名（_v2 之类）
+  ② 断点续跑兜底：开餐前独立检查前置菜是否已完成（.done），是就直接敲铃
+  ③ 等铃加超时降级；出餐阶段挪进 finally，就算阻塞也要能收尾
 
 运行：python3 deadlock_demo_fixed.py
-预期：同样的事故现场，流程正常走完，summary_report/ 生成
+预期：同样的事故现场，流程正常走完，serve_report/ 如期生成。
 """
 import threading
 import time
@@ -14,83 +14,84 @@ from datetime import datetime
 from pathlib import Path
 
 BASE = Path(__file__).parent
-SCRIPT_DIR = BASE / "scripts"
-REPORT_DIR = BASE / "summary_report"
+MENU_DIR = BASE / "menu"
+REPORT_DIR = BASE / "serve_report"
 
-# 修复①：放宽为前缀匹配 —— 只认编号和主题，容忍版本间改名
-PREREQUISITE_PREFIX = "001_02_客户"
-WAIT_TIMEOUT_SECONDS = 5   # 教学演示用 5 秒；生产按业务定，例如 1800
+# 修复①：只写到"编号 + 菜名主干"，比较时用前缀匹配，改名不再击穿信号
+PREREQUISITE_KEY = "001_02_切配前菜"
 
-EARLY_EVENT = threading.Event()
+BELL = threading.Event()
+WAIT_TIMEOUT = 3.0
 
 
 def log(tag: str, msg: str):
-    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [{tag:<7}] {msg}", flush=True)
+    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [{tag:<4}] {msg}", flush=True)
 
 
-def iter_sql_files(root: Path):
-    return sorted(root.rglob("*.sql"))
+def iter_recipes(root: Path):
+    return sorted(root.rglob("*.recipe"))
 
 
-def run_sql(path: Path):
+def prereq_already_done(root: Path) -> bool:
+    """修复②：独立检查前置菜是否已在上一轮完成（.done），不依赖本轮是否遍历到它"""
+    return any(p.name.startswith(PREREQUISITE_KEY) and p.suffix == ".done"
+               for p in root.rglob("*.done"))
+
+
+def cook(path: Path):
     time.sleep(0.15)
-    log("迁移", f"执行 {path.parent.name}/{path.name} ... 成功")
-    path.rename(path.with_suffix(".ok"))
-    # 修复①：前缀匹配（不再严格相等）
-    if path.name.startswith(PREREQUISITE_PREFIX):
-        log("迁移", f"前置脚本执行成功，敲铃（set）")
-        EARLY_EVENT.set()
+    log("后厨", f"制作 {path.parent.name}/{path.name} ... 完成")
+    path.rename(path.with_suffix(".done"))
+    # 修复①：前缀匹配，_v2 / _final 这类改名都还能认出来
+    if path.name.startswith(PREREQUISITE_KEY):
+        log("后厨", "关键前菜做好了，敲铃（set）")
+        BELL.set()
 
 
-def check_prerequisite_done() -> bool:
-    """修复②：状态驱动 —— 独立检查前置脚本是否已完成，不依赖'这次刚好执行到它'"""
-    return any(p.name.startswith(PREREQUISITE_PREFIX) for p in SCRIPT_DIR.rglob("*.ok"))
+def prep_stage():
+    recipes = iter_recipes(MENU_DIR)
+    total = len(recipes)
+    done = 0
+    for r in recipes:
+        cook(r)
+        done += 1
+    log("后厨", f"阶段一完成：总数={total}，成功={done}，失败={total - done}")
 
 
-def early_task():
-    log("预汇总", "等待前置脚本完成信号 ...")
-    # 修复③：带超时的等待，超时降级（不影响正确性，只影响提前量）
-    got = EARLY_EVENT.wait(timeout=WAIT_TIMEOUT_SECONDS)
+def waiter_task():
+    """修复②：开餐前先独立判断前置菜是否已完成，已完成就直接敲铃，不等本轮遍历"""
+    if prereq_already_done(MENU_DIR):
+        log("传菜", "检测到「切配前菜」上一轮已完成（.done），直接敲铃")
+        BELL.set()
+    log("传菜", "等待「切配前菜」完成信号 ...")
+    # 修复③：等铃加超时，超时降级放行，不让整条流水线被一声铃吊死
+    got = BELL.wait(timeout=WAIT_TIMEOUT)
     if got:
-        log("预汇总", "收到信号，完成分段统计")
+        log("传菜", "收到铃声，完成点单核对")
     else:
-        log("预汇总", f"等待超时（{WAIT_TIMEOUT_SECONDS}s），降级：跳过提前统计，并入收尾")
+        log("传菜", f"等待超时（{WAIT_TIMEOUT:.0f}s），按降级策略放行，并记警告")
 
 
-def phase1_migrate():
-    files = iter_sql_files(SCRIPT_DIR)
-    total = len(files)
-    ok = 0
-    for f in files:
-        run_sql(f)
-        ok += 1
-    log("迁移", f"阶段一完成：总数={total}，成功={ok}，失败={total - ok}")
-
-
-def phase2_finalize():
-    log("收尾", "统一创建主键与索引 ...")
-    log("收尾", "生成汇总报告 ...")
+def serve_stage():
+    log("出餐", "汇总本次出餐清单 ...")
+    log("出餐", "按桌号依次上菜 ...")
     REPORT_DIR.mkdir(exist_ok=True)
-    (REPORT_DIR / "report.txt").write_text("迁移汇总：全部成功\n", encoding="utf-8")
+    (REPORT_DIR / "report.txt").write_text("出餐汇总：全部完成\n", encoding="utf-8")
 
 
 def main():
-    # 修复②：断点续跑兜底 —— 上轮已完成就先敲铃，不等"这次执行"
-    if check_prerequisite_done():
-        log("预汇总", "检测到前置脚本已在上轮完成（.ok），直接放行信号")
-        EARLY_EVENT.set()
+    waiter = threading.Thread(target=waiter_task, daemon=True)
+    waiter.start()
 
-    worker = threading.Thread(target=early_task, daemon=True)
-    worker.start()
+    prep_stage()
 
+    log("后厨", "进入出餐阶段，等待传菜任务结束 ...")
     try:
-        phase1_migrate()
-        log("迁移", "进入收尾阶段，等待预汇总任务结束 ...")
-        worker.join(timeout=WAIT_TIMEOUT_SECONDS)
+        waiter.join(timeout=WAIT_TIMEOUT + 2)
     finally:
-        # 兜底：就算上面阻塞，收尾也要能跑
-        phase2_finalize()
-    log("迁移", "迁移流程全部完成 ✓")
+        # 修复③：出餐阶段放 finally，传菜那边出任何问题都不影响收尾
+        serve_stage()
+    log("后厨", "全部菜品出餐完成 ✓")
 
 
 if __name__ == "__main__":
